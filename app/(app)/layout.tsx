@@ -1,15 +1,13 @@
+import { getOptionalUser } from "@/lib/auth";
 import { AppShell } from "@/components/app-shell";
 import { ensureTutorProfile } from "@/lib/data";
 import { createClient } from "@/lib/supabase/server";
 
 export default async function ProtectedLayout({ children }: { children: React.ReactNode }) {
-  const supabase = await createClient();
-  const {
-    data: { user }
-  } = await supabase.auth.getUser();
-
+  const user = await getOptionalUser();
   if (!user) return <AppShell tutorName="Demo workspace" isGuest>{children}</AppShell>;
 
+  const supabase = await createClient();
   await ensureTutorProfile(user);
 
   const { data: tutor } = await supabase

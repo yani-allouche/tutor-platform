@@ -22,6 +22,17 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     return NextResponse.json({ error: "File is too large. Maximum size is 50 MB." }, { status: 400 });
   }
 
+  let layout;
+  try {
+    layout = JSON.parse(String(formData.get("layout") ?? "null"));
+  } catch {
+    return NextResponse.json({ error: "Invalid material layout." }, { status: 400 });
+  }
+  if (layout && (![layout.x, layout.y, layout.width, layout.height].every(Number.isFinite) ||
+      layout.width <= 0 || layout.height <= 0 || !["document", "element"].includes(layout.displayMode))) {
+    return NextResponse.json({ error: "Invalid material layout." }, { status: 400 });
+  }
+
   const supabase = await createClient();
   const { data: board, error: boardError } = await supabase
     .from("boards")
@@ -83,10 +94,10 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       parent_material_id: null,
       page_number: null,
       type: isPdf ? "pdf" : "image",
-      x: 80,
-      y: 80,
-      width: isPdf ? 520 : 420,
-      height: isPdf ? 640 : 280,
+      x: layout?.x ?? 80,
+      y: layout?.y ?? 80,
+      width: layout?.width ?? (isPdf ? 520 : 420),
+      height: layout?.height ?? (isPdf ? 640 : 280),
       rotation: 0,
       z_index: Number(latestObject?.z_index ?? -1) + 1,
       data: {
@@ -96,7 +107,12 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
         fileSize: uploadedFile.file_size,
         storagePath: uploadedFile.storage_url,
         page: 1,
-        pageCount: isPdf ? null : 1
+        displayMode: layout?.displayMode ?? "element",
+        displayState: "normal",
+        pageCount: isPdf ? Number(layout?.pageCount) || null : 1,
+        ...(isPdf
+          ? { pageWidth: Number(layout?.pageWidth), pageHeight: Number(layout?.pageHeight) }
+          : { naturalWidth: Number(layout?.naturalWidth), naturalHeight: Number(layout?.naturalHeight) })
       }
     })
     .select("id,board_id,parent_material_id,page_number,type,x,y,width,height,rotation,z_index,data,created_at,updated_at")

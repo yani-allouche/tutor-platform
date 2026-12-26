@@ -1,5 +1,6 @@
+import { BrandMark } from "@/components/brand-mark";
+import { hasSupabaseConfig } from "@/lib/supabase/env";
 import Link from "next/link";
-import { UserPlus } from "lucide-react";
 import { signUp } from "../auth/actions";
 
 export default async function SignupPage({
@@ -7,18 +8,25 @@ export default async function SignupPage({
 }: {
   searchParams: Promise<{ error?: string }>;
 }) {
+  if (!hasSupabaseConfig()) {
+    return (
+      <main className="mx-auto mt-20 max-w-md rounded-xl bg-white p-8">
+        <h1 className="text-xl font-semibold">Accounts are unavailable in this LessonPip preview</h1>
+        <p className="my-4">You can still try a lesson. Your whiteboard edits will disappear when you leave.</p>
+        <Link className="btn-primary" href="/demo">Try a lesson</Link>
+      </main>
+    );
+  }
   const params = await searchParams;
 
   return (
     <main className="flex min-h-screen items-center justify-center bg-mist px-4 py-10">
       <section className="w-full max-w-lg rounded-lg border border-slate-200 bg-white p-8 shadow-sm">
         <div className="mb-8 flex items-center gap-3">
-          <div className="flex size-10 items-center justify-center rounded-md bg-leaf text-white">
-            <UserPlus size={20} aria-hidden="true" />
-          </div>
+          <BrandMark size={40} />
           <div>
-            <h1 className="text-xl font-semibold text-ink">Create tutor account</h1>
-            <p className="text-sm text-slate-500">Tutor-only access for your private workspace</p>
+            <h1 className="text-xl font-semibold text-ink">Create your LessonPip account</h1>
+            <p className="text-sm text-slate-500">Your private teaching workspace</p>
           </div>
         </div>
 

@@ -3,24 +3,26 @@
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 
-export async function createBoard(lessonId: string) {
+export async function createBoard(lessonId: string, name?: string) {
   const supabase = await createClient();
   const { data: existing, error: countError } = await supabase
     .from("boards")
-    .select("id")
-    .eq("lesson_id", lessonId);
+    .select("order")
+    .eq("lesson_id", lessonId)
+    .order("order", { ascending: false })
+    .limit(1);
 
   if (countError) throw new Error(countError.message);
 
-  const nextOrder = (existing?.length ?? 0) + 1;
-  const { error } = await supabase.from("boards").insert({
+  const nextOrder = (existing?.[0]?.order ?? 0) + 1;
+  const { data, error } = await supabase.from("boards").insert({
     lesson_id: lessonId,
-    name: `Board ${nextOrder}`,
+    name: name?.trim() || `Board ${nextOrder}`,
     order: nextOrder
-  });
+  }).select("*").single();
 
   if (error) throw new Error(error.message);
-  revalidatePath(`/lessons/${lessonId}`);
+  return data;
 }
 
 export async function renameBoard(lessonId: string, boardId: string, formData: FormData) {
@@ -43,12 +45,13 @@ export async function deleteBoard(lessonId: string, boardId: string) {
     .order("order", { ascending: true });
 
   if (boardsError) throw new Error(boardsError.message);
-  if ((boards?.length ?? 0) <= 1) return;
+  if (!boards || boards.length <= 1) throw new Error("Keep at least one lesson page.");
 
-  const { error } = await supabase.from("boards").delete().eq("id", boardId).eq("lesson_id", lessonId);
+  const { error } = await supabase.from("boards").delete()
+    .eq("id", boardId).eq("lesson_id", lessonId).select("id").single();
   if (error) throw new Error(error.message);
 
-  await normalizeBoardOrder(lessonId);
+  // The tabs derive their numbers from sort order. Gaps do not require rewriting sibling pages.
   revalidatePath(`/lessons/${lessonId}`);
 }
 
@@ -127,19 +130,4 @@ export async function moveBoard(lessonId: string, boardId: string, direction: "u
   if (targetError) throw new Error(targetError.message);
 
   revalidatePath(`/lessons/${lessonId}`);
-}
-
-async function normalizeBoardOrder(lessonId: string) {
-  const supabase = await createClient();
-  const { data: boards, error } = await supabase
-    .from("boards")
-    .select("id")
-    .eq("lesson_id", lessonId)
-    .order("order", { ascending: true });
-
-  if (error) throw new Error(error.message);
-
-  await Promise.all(
-    (boards ?? []).map((board, index) => supabase.from("boards").update({ order: index + 1 }).eq("id", board.id))
-  );
 }

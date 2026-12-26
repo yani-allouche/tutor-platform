@@ -1,10 +1,11 @@
 import type { Metadata } from "next";
-import { Analytics } from "@vercel/analytics/next";
+import { ProductAnalytics } from "@/components/product-analytics";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "Tutor Platform",
-  description: "Tutor-only lesson workspace foundation"
+  title: "LessonPip",
+  icons: { icon: "/lessonpip.svg" },
+  description: "Lesson workspace for independent language tutors"
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
@@ -12,7 +13,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
     <html lang="en">
       <body>
         {children}
-        <Analytics />
+        <ProductAnalytics />
       </body>
     </html>
   );

@@ -1,11 +1,16 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import Link from "next/link";
+import { Feedback } from "@/components/feedback";
 import { useRouter } from "next/navigation";
-import { Stage, Layer, Rect, Ellipse, Text, Line, Arrow, Transformer, RegularPolygon, Image as KonvaImage } from "react-konva";
+import { Stage, Layer, Group, Rect, Ellipse, Text, Line, Arrow, Transformer, RegularPolygon, Image as KonvaImage } from "react-konva";
 import type Konva from "konva";
 import {
   ArrowLeftRight,
+  FilePlus2,
+  PanelsTopLeft,
+  Presentation,
   ChevronLeft,
   ChevronRight,
   Download,
@@ -21,6 +26,7 @@ import {
   Redo2,
   RotateCcw,
   Shapes,
+  Trash2,
   Type,
   Undo2,
   X,
@@ -28,6 +34,20 @@ import {
   ZoomOut
 } from "lucide-react";
 import type { Board, LessonSummary, WhiteboardObject, WhiteboardObjectType } from "@/lib/types";
+import { recordWhiteboardUse } from "@/lib/analytics";
+
+import { createBoard, deleteBoard } from "@/app/(app)/lessons/[id]/boards/actions";
+import { documentView, placeMaterial } from "@/lib/material-layout";
+
+type PageSnapshot = {
+  objects: WhiteboardObject[];
+  history: WhiteboardObject[][];
+  future: WhiteboardObject[][];
+  position: { x: number; y: number };
+  scale: number;
+  fitted: boolean;
+  pdfId: string | null;
+};
 
 type Tool = "select" | "hand" | "text" | "pencil" | "highlighter" | "shape" | "arrow" | "delete";
 
@@ -52,22 +72,44 @@ const DRAW_COLORS = ["#172026", "#2f6f5e", "#d95f49", "#2563eb", "#7c3aed"];
 const HIGHLIGHT_COLORS = ["#f5c542", "#90e0ef", "#b9fbc0", "#ffadad", "#d8b4fe"];
 const SHAPE_FILLS = ["rgba(47, 111, 94, 0.08)", "rgba(37, 99, 235, 0.10)", "rgba(217, 95, 73, 0.10)", "rgba(245, 197, 66, 0.18)", "transparent"];
 const SHAPES = ["rect", "ellipse", "triangle", "diamond"] as const;
-export function ClassroomEditor({
+function sampleView(width: number, height: number) {
+  const scale = Math.max(MIN_ZOOM, Math.min(1.25, (width - 82) / 640, (height - 135) / 530));
+  return { scale, position: { x: 74 + (width - 82 - 640 * scale) / 2, y: Math.max(68, (height - 530 * scale) / 2) } };
+}
+
+export function ClassroomEditor(props: Parameters<typeof LessonWorkspace>[0]) {
+  return <LessonWorkspace key={props.lesson.id} {...props} />;
+}
+
+function LessonWorkspace({
   lesson,
   boards,
   lessonOptions,
+  sample,
   isGuestMode = false
 }: {
   lesson: LessonEditorData;
   boards: Board[];
   lessonOptions: LessonSummary[];
+  sample?: WhiteboardObject[];
   isGuestMode?: boolean;
 }) {
   const router = useRouter();
-  const sortedBoards = useMemo(() => [...boards].sort((a, b) => a.order - b.order), [boards]);
-  const [activeBoardId, setActiveBoardId] = useState(sortedBoards[0]?.id ?? "");
+  const [pages, setPages] = useState(() => [...boards].sort((a, b) => a.order - b.order));
+  const [activeBoardId, setActiveBoardId] = useState(pages[0]?.id ?? "");
+  const snapshots = useRef(new Map<string, PageSnapshot>());
+  const objectUrls = useRef(new Set<string>());
+  const [pendingFile, setPendingFile] = useState<File | null>(null);
+  const [switching, setSwitching] = useState(false);
+  const [ready, setReady] = useState(isGuestMode);
+  const [loadError, setLoadError] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [deleting, setDeleting] = useState(false);
+  const [pdfId, setPdfId] = useState<string | null>(null);
+  const activeTab = useRef<HTMLButtonElement>(null);
+  const [fitted, setFitted] = useState(true);
   const [tool, setTool] = useState<Tool>("select");
-  const [objects, setObjects] = useState<WhiteboardObject[]>([]);
+  const [objects, setObjects] = useState<WhiteboardObject[]>(sample ?? []);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [textColor, setTextColor] = useState("#172026");
@@ -92,7 +134,7 @@ export function ClassroomEditor({
   const [viewportScale, setViewportScale] = useState(1);
   const [stagePosition, setStagePosition] = useState({ x: 0, y: 0 });
   const [spacePressed, setSpacePressed] = useState(false);
-  const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "error" | "guest">("saved");
+  const [saveStatus, setSaveStatus] = useState<"saved" | "saving" | "error" | "guest">(isGuestMode ? "guest" : "saved");
   const [history, setHistory] = useState<WhiteboardObject[][]>([]);
   const [future, setFuture] = useState<WhiteboardObject[][]>([]);
   const stageRef = useRef<Konva.Stage>(null);
@@ -100,41 +142,47 @@ export function ClassroomEditor({
   const transformerRef = useRef<Konva.Transformer>(null);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const materialHoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const skipNextSave = useRef(false);
+  const savedObjects = useRef(objects);
+  const saveQueue = useRef(Promise.resolve(true));
+  const saving = useRef(false);
+  const busy = switching || isUploading || !ready;
   const rootObjects = objects.filter((object) => !object.parent_material_id);
   const materialObjects = rootObjects.filter(isMaterialObject);
   const minimizedMaterials = materialObjects.filter((object) => object.data.displayState === "minimized");
 
-  useEffect(() => {
-    if (!sortedBoards.length) return;
-    if (!sortedBoards.some((board) => board.id === activeBoardId)) {
-      setActiveBoardId(sortedBoards[0].id);
-    }
-  }, [activeBoardId, sortedBoards]);
+  const documentObject = materialObjects.find(item => item.data.displayMode === "document");
+  const selected = objects.find(item => item.id === selectedId);
+  const selectedMaterial = Boolean(selected && isMaterialObject(selected));
+  const samplePage = sample && boards[0]?.id === activeBoardId;
+  const pageIndex = pages.findIndex(page => page.id === activeBoardId);
+  const pdfs = materialObjects.filter(item => item.type === "pdf" && item.data.displayState !== "minimized");
+  const activePdf = pdfs.find(item => item.id === pdfId) ?? pdfs[0];
+  const [measured, setMeasured] = useState(false);
 
   useEffect(() => {
-    if (!activeBoardId) return;
+    const urls = objectUrls.current;
+    return () => urls.forEach(url => URL.revokeObjectURL(url));
+  }, []);
 
-    setSelectedId(null);
-    setHistory([]);
-    setFuture([]);
-    setSaveStatus(isGuestMode ? "guest" : "saved");
-    skipNextSave.current = true;
-
-    if (isGuestMode) {
-      setObjects([]);
-      return;
-    }
-
-    fetch(`/api/boards/${activeBoardId}/objects`, { cache: "no-store" })
-      .then((response) => response.json())
-      .then((payload: { objects?: WhiteboardObject[] }) => {
-        setObjects(payload.objects ?? []);
+  useEffect(() => {
+    activeTab.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (ready || !activeBoardId) return;
+    const controller = new AbortController();
+    fetch(`/api/boards/${activeBoardId}/objects`, { cache: "no-store", signal: controller.signal })
+      .then(async response => {
+        if (!response.ok) throw new Error();
+        const payload = await response.json();
+        if (!Array.isArray(payload.objects)) throw new Error();
+        if (controller.signal.aborted) return;
+        savedObjects.current = payload.objects;
+        setObjects(payload.objects);
+        setReady(true);
       })
       .catch(() => {
-        setSaveStatus("error");
+        if (!controller.signal.aborted) setLoadError(true);
       });
-  }, [activeBoardId, isGuestMode]);
+    return () => controller.abort();
+  }, [activeBoardId, ready, retry]);
 
   useEffect(() => {
     const node = viewportRef.current;
@@ -143,10 +191,10 @@ export function ClassroomEditor({
     function measure() {
       const rect = node?.getBoundingClientRect();
       if (!rect) return;
-      setViewportSize({
-        width: Math.max(360, Math.floor(rect.width)),
-        height: Math.max(420, Math.floor(rect.height))
-      });
+      const width = Math.max(1, Math.floor(rect.width));
+      const height = Math.max(1, Math.floor(rect.height));
+      setViewportSize({ width, height });
+      setMeasured(true);
     }
 
     measure();
@@ -156,49 +204,60 @@ export function ClassroomEditor({
   }, []);
 
   useEffect(() => {
-    if (!transformerRef.current || !stageRef.current) return;
-
-    const selectedObject = selectedId ? objects.find((object) => object.id === selectedId) : null;
-    const canTransformSelected = selectedObject ? !isMaterialObject(selectedObject) : false;
-    const selectedNode = tool === "select" && selectedId && canTransformSelected ? stageRef.current.findOne(`#${selectedId}`) : null;
-    transformerRef.current.nodes(selectedNode ? [selectedNode] : []);
-    transformerRef.current.getLayer()?.batchDraw();
-  }, [selectedId, objects, tool]);
+    if (!ready || !measured || !fitted) return;
+    const view = documentObject ? documentView(getMaterialBounds(documentObject), viewportSize)
+      : samplePage ? sampleView(viewportSize.width, viewportSize.height) : null;
+    if (view) {
+      setViewportScale(view.scale);
+      setStagePosition(view.position);
+    }
+  }, [ready, measured, fitted, activeBoardId, documentObject, samplePage, viewportSize]);
 
   useEffect(() => {
-    if (!activeBoardId) return;
-    if (isGuestMode) {
-      setSaveStatus("guest");
-      return;
-    }
+    if (!transformerRef.current || !stageRef.current) return;
 
-    if (skipNextSave.current) {
-      skipNextSave.current = false;
-      return;
-    }
+    const selectedNode = tool === "select" && selectedId && selectedId !== documentObject?.id
+      ? stageRef.current.findOne(`#${selectedId}`) : null;
+    transformerRef.current.nodes(selectedNode ? [selectedNode] : []);
+    transformerRef.current.getLayer()?.batchDraw();
+  }, [selectedId, objects, tool, documentObject]);
 
-    setSaveStatus("saving");
+  const saveNow = useCallback(async () => {
+    if (isGuestMode || !ready || (!saving.current && savedObjects.current === objects)) return true;
+    saving.current = true;
     if (saveTimer.current) clearTimeout(saveTimer.current);
-
-    saveTimer.current = setTimeout(() => {
-      fetch(`/api/boards/${activeBoardId}/objects`, {
+    setSaveStatus("saving");
+    // Sequence writes so a slow autosave cannot overwrite edits when leaving a page.
+    const save = saveQueue.current.then(async () => {
+      if (savedObjects.current === objects) return true;
+      const response = await fetch(`/api/boards/${activeBoardId}/objects`, {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ objects: objects.filter(isSavableObject) })
-      })
-        .then((response) => {
-          if (!response.ok) throw new Error("Save failed");
-          setSaveStatus("saved");
-        })
-        .catch(() => {
-          setSaveStatus("error");
-        });
-    }, 650);
+      });
+      if (response.ok) savedObjects.current = objects;
+      return response.ok;
+    }).catch(() => false);
+    saveQueue.current = save;
+    const ok = await save;
+    if (saveQueue.current === save) {
+      saving.current = false;
+      setSaveStatus(ok ? "saved" : "error");
+    }
+    return ok;
+  }, [activeBoardId, objects, isGuestMode, ready]);
 
-    return () => {
-      if (saveTimer.current) clearTimeout(saveTimer.current);
-    };
-  }, [activeBoardId, objects, isGuestMode]);
+  useEffect(() => {
+    if (isGuestMode || !ready) return;
+    if (!saving.current && savedObjects.current === objects) {
+      setSaveStatus("saved");
+      return;
+    }
+    setSaveStatus("saving");
+    const timer = setTimeout(() => void saveNow(), 650);
+    saveTimer.current = timer;
+    return () => clearTimeout(timer);
+  }, [isGuestMode, objects, ready, saveNow]);
 
   const updateObjects = useCallback((next: WhiteboardObject[], remember = true) => {
     if (remember) {
@@ -210,6 +269,8 @@ export function ClassroomEditor({
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
+      if (busy) return;
+      if (event.target instanceof Element && event.target.closest("dialog, input, textarea, select")) return;
       if (event.code === "Space" && !editingTextId) {
         event.preventDefault();
         setSpacePressed(true);
@@ -241,81 +302,86 @@ export function ClassroomEditor({
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("keyup", handleKeyUp);
     };
-  }, [editingTextId, selectedId, objects, updateObjects]);
+  }, [busy, editingTextId, selectedId, objects, updateObjects]);
 
-  async function uploadMaterial(file: File) {
-    if (!activeBoardId) return;
-
-    setUploadError(null);
+  function chooseFile(file: File) {
     if (!["application/pdf", "image/png", "image/jpeg"].includes(file.type)) {
       setUploadError("Upload a PDF, PNG, JPG, or JPEG.");
-      return;
-    }
-
-    if (file.size > 50 * 1024 * 1024) {
+    } else if (file.size > 50 * 1024 * 1024) {
       setUploadError("File is too large. Maximum size is 50 MB.");
-      return;
+    } else {
+      setUploadError(null);
+      setPendingFile(file);
     }
+  }
 
+  async function uploadMaterial(file: File, newPage: boolean) {
+    if (busy) return;
+    setPendingFile(null);
     setIsUploading(true);
-
-    if (isGuestMode) {
-      const objectUrl = URL.createObjectURL(file);
-      const timestamp = new Date().toISOString();
-      const materialObject: WhiteboardObject = {
-        id: crypto.randomUUID(),
-        board_id: activeBoardId,
-        parent_material_id: null,
-        page_number: null,
-        type: file.type === "application/pdf" ? "pdf" : "image",
-        x: 0,
-        y: 0,
-        width: Math.max(360, viewportSize.width),
-        height: Math.max(320, viewportSize.height),
-        rotation: 0,
-        z_index: objects.length,
-        data: {
-          url: objectUrl,
-          filename: file.name,
-          fileType: file.type,
-          fileSize: file.size,
-          displayMode: "fullBoard",
-          displayState: "normal",
-          page: 1
-        },
-        created_at: timestamp,
-        updated_at: timestamp
-      };
-      const fittedObject = fitMaterialToBoard(materialObject);
-      updateObjects([...objects, fittedObject]);
-      setSelectedId(materialObject.id);
-      setTool("select");
-      setViewportScale(1);
-      setStagePosition({ x: 0, y: 0 });
-      setSaveStatus("guest");
-      setIsUploading(false);
-      return;
-    }
-
-    const body = new FormData();
-    body.append("file", file);
-
+    let created: Board | undefined;
+    const url = URL.createObjectURL(file);
     try {
-      const response = await fetch(`/api/boards/${activeBoardId}/materials`, {
-        method: "POST",
-        body
-      });
-      const payload = (await response.json()) as { object?: WhiteboardObject; error?: string };
-      if (!response.ok || !payload.object) throw new Error(payload.error ?? "Upload failed");
-      const fittedObject = fitMaterialToBoard(payload.object);
-      updateObjects([...objects, fittedObject]);
-      setSelectedId(payload.object.id);
-      setTool("select");
-      setViewportScale(1);
-      setStagePosition({ x: 0, y: 0 });
+      const isPdf = file.type === "application/pdf";
+      const size = await measureFile(url, isPdf);
+      if (!await saveNow()) throw new Error("Save failed. Try again before uploading.");
+      const timestamp = new Date().toISOString();
+      if (newPage) {
+        created = isGuestMode ? {
+          id: crypto.randomUUID(), lesson_id: lesson.id, name: file.name,
+          order: pages.length + 1, created_at: timestamp, updated_at: timestamp
+        } : await createBoard(lesson.id, file.name);
+      }
+      const boardId = created?.id ?? activeBoardId;
+      const view = { ...viewportToCanvas({ x: 0, y: 0 }), width: viewportSize.width / viewportScale, height: viewportSize.height / viewportScale };
+      const box = newPage
+        ? { x: 0, y: 0, width: 900, height: 900 * size.height / size.width }
+        : placeMaterial(size, view, rootObjects.filter(item => item.data.displayState !== "minimized").map(getObjectBounds), viewportScale);
+      const data = {
+        displayMode: newPage ? "document" : "element",
+        displayState: "normal", page: 1, pageCount: size.pageCount,
+        ...(isPdf ? { pageWidth: size.width, pageHeight: size.height } : { naturalWidth: size.width, naturalHeight: size.height })
+      };
+      let material: WhiteboardObject;
+      if (isGuestMode) {
+        material = {
+          id: crypto.randomUUID(), board_id: boardId, type: isPdf ? "pdf" : "image",
+          ...box, rotation: 0, z_index: newPage ? 0 : objects.length,
+          data: { ...data, url, filename: file.name, fileType: file.type, fileSize: file.size }
+        };
+        objectUrls.current.add(url);
+      } else {
+        const body = new FormData();
+        body.append("file", file);
+        body.append("layout", JSON.stringify({ ...box, ...data }));
+        const response = await fetch(`/api/boards/${boardId}/materials`, { method: "POST", body });
+        const payload = await response.json();
+        if (!response.ok || !payload.object) throw new Error(payload.error ?? "Upload failed");
+        material = payload.object;
+      }
+      if (created) {
+        const page = created;
+        setPages(current => [...current, page]);
+        activatePage(page.id, [material]);
+      } else {
+        const next = [...objects, material];
+        savedObjects.current = next;
+        updateObjects(next);
+        setFitted(false);
+        if (isPdf) setPdfId(material.id);
+        setSelectedId(material.id);
+        setTool("select");
+        setStagePosition({
+          x: stagePosition.x - Math.max(0, (box.x + box.width) * viewportScale + stagePosition.x + 24 - viewportSize.width),
+          y: stagePosition.y - Math.max(0, (box.y + box.height) * viewportScale + stagePosition.y + 64 - viewportSize.height)
+        });
+      }
+      recordWhiteboardUse();
     } catch (error) {
       setUploadError(error instanceof Error ? error.message : "Upload failed");
+      if (created && !isGuestMode) await deleteBoard(lesson.id, created.id).catch(() => undefined);
     } finally {
+      if (!objectUrls.current.has(url)) URL.revokeObjectURL(url);
       setIsUploading(false);
     }
   }
@@ -364,11 +430,14 @@ export function ClassroomEditor({
               }
             };
 
+    if (target) object.data.referenceWidth = target.bounds.width;
     updateObjects([...objects, object]);
     setSelectedId(object.id);
     setTool("select");
     if (type === "text") {
       window.setTimeout(() => setEditingTextId(object.id), 0);
+    } else {
+      recordWhiteboardUse();
     }
   }
 
@@ -402,48 +471,13 @@ export function ClassroomEditor({
     };
   }
 
-  function fitMaterialToBoard(object: WhiteboardObject, sourceSize?: { width: number; height: number }): WhiteboardObject {
-    const width = Math.max(360, viewportSize.width);
-    const fallbackHeight = Math.max(320, viewportSize.height);
-    const height =
-      sourceSize && sourceSize.width > 0 && sourceSize.height > 0
-        ? Math.max(fallbackHeight, width * (sourceSize.height / sourceSize.width))
-        : fallbackHeight;
-
-    return {
-      ...object,
-      x: 0,
-      y: 0,
-      width,
-      height,
-      data: {
-        ...object.data,
-        displayMode: "fullBoard",
-        displayState: "normal"
-      }
-    };
-  }
-
-  function viewportRectFromCanvas(bounds: { x: number; y: number; width: number; height: number }) {
-    const position = canvasToViewport({ x: bounds.x, y: bounds.y });
-    return {
-      x: position.x,
-      y: position.y,
-      width: bounds.width * viewportScale,
-      height: bounds.height * viewportScale
-    };
-  }
-
   function getViewportCenter() {
     return viewportToCanvas({ x: viewportSize.width / 2, y: viewportSize.height / 2 });
   }
 
-  function clampScale(scale: number) {
-    return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, scale));
-  }
-
   function zoomAt(nextScale: number, center = { x: viewportSize.width / 2, y: viewportSize.height / 2 }) {
-    const clampedScale = clampScale(nextScale);
+    setFitted(false);
+    const clampedScale = Math.min(Math.max(MAX_ZOOM, viewportScale), Math.max(Math.min(MIN_ZOOM, viewportScale), nextScale));
     const canvasPoint = viewportToCanvas(center);
     setViewportScale(clampedScale);
     setStagePosition({
@@ -453,6 +487,14 @@ export function ClassroomEditor({
   }
 
   function resetViewport() {
+    setFitted(true);
+    if (samplePage || documentObject) {
+      const view = documentObject ? documentView(getMaterialBounds(documentObject), viewportSize)
+        : sampleView(viewportSize.width, viewportSize.height);
+      setViewportScale(view.scale);
+      setStagePosition(view.position);
+      return;
+    }
     setViewportScale(1);
     setStagePosition({ x: 0, y: 0 });
   }
@@ -467,6 +509,7 @@ export function ClassroomEditor({
       return;
     }
 
+    setFitted(false);
     setStagePosition((current) => ({
       x: current.x - event.evt.deltaX,
       y: current.y - event.evt.deltaY
@@ -483,15 +526,19 @@ export function ClassroomEditor({
     const isStage = event.target === event.target.getStage() || event.target.name() === "canvas-background";
     const materialTarget = getMaterialTargetAtPoint(pointer);
 
+    if (materialTarget) setPdfId(materialTarget.id);
     if (tool === "select") {
+      if (event.target.name() === "material-hit-surface") {
+        setSelectedId(materialTarget?.id ?? null);
+        return;
+      }
       if (isStage) setSelectedId(null);
       return;
     }
 
     if (tool === "delete") {
       const targetId = findObjectId(event.target);
-      if (targetId) removeObject(targetId);
-      else if (selectedId) removeObject(selectedId);
+      if (targetId && !materialObjects.some(item => item.id === targetId)) removeObject(targetId);
       return;
     }
 
@@ -525,6 +572,7 @@ export function ClassroomEditor({
         rotation: 0,
         z_index: objects.length,
         data: {
+          referenceWidth: materialTarget?.bounds.width,
           points: [startPoint.x, startPoint.y],
           stroke: tool === "pencil" ? penColor : highlightColor,
           strokeWidth: tool === "pencil" ? penWidth : highlightWidth,
@@ -557,6 +605,13 @@ export function ClassroomEditor({
   }
 
   function handleStageMouseUp() {
+    const stroke = objects.at(-1);
+    if (isDrawing && stroke && (stroke.type === "pencil_stroke" || stroke.type === "highlighter_stroke")) {
+      const points = stroke.data.points;
+      if (Array.isArray(points) && points.some((value, i) => value !== points[i % 2])) {
+        recordWhiteboardUse();
+      }
+    }
     setIsDrawing(false);
     setDrawingTarget(null);
   }
@@ -565,28 +620,61 @@ export function ClassroomEditor({
     updateObjects(objects.map((object) => (object.id === id ? { ...object, ...patch } : object)), remember);
   }
 
-  async function saveNow(nextObjects = objects) {
-    if (!activeBoardId) return true;
-    if (isGuestMode) {
-      setSaveStatus("guest");
-      return true;
-    }
+  function activatePage(id: string, initial?: WhiteboardObject[], discard = false) {
+    if (ready && !discard) snapshots.current.set(activeBoardId, { objects, history, future, position: stagePosition, scale: viewportScale, fitted, pdfId });
+    const cached = snapshots.current.get(id);
+    const next = cached?.objects ?? initial;
+    setFitted(cached?.fitted ?? true);
+    setPdfId(cached?.pdfId ?? null);
+    savedObjects.current = next ?? [];
+    setObjects(savedObjects.current);
+    setHistory(cached?.history ?? []);
+    setFuture(cached?.future ?? []);
+    setStagePosition(cached?.position ?? { x: 0, y: 0 });
+    setViewportScale(cached?.scale ?? 1);
+    setReady(Boolean(next));
+    setLoadError(false);
+    setActiveBoardId(id);
+    setTool("select");
+    setSelectedId(null);
+    setEditingTextId(null);
+    setHoveredMaterialId(null);
+    setControlsHoveredMaterialId(null);
+    setUploadError(null);
+    setIsDrawing(false);
+    setSpacePressed(false);
+  }
 
-    if (saveTimer.current) clearTimeout(saveTimer.current);
-    setSaveStatus("saving");
+  async function switchPage(id: string) {
+    if (id === activeBoardId || switching || isUploading) return;
+    setSwitching(true);
+    if (await saveNow()) activatePage(id);
+    setSwitching(false);
+  }
 
+  async function removePage() {
+    if (busy || pages.length <= 1 || pageIndex < 0) return;
+    if (!window.confirm(`Delete lesson page ${pageIndex + 1} and all its annotations? This cannot be undone.`)) return;
+    setDeleting(true);
+    setSwitching(true);
     try {
-      const response = await fetch(`/api/boards/${activeBoardId}/objects`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ objects: nextObjects.filter(isSavableObject) })
-      });
-      if (!response.ok) throw new Error("Save failed");
-      setSaveStatus("saved");
-      return true;
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      await saveQueue.current;
+      if (!isGuestMode) await deleteBoard(lesson.id, activeBoardId);
+      const remaining = pages.filter(page => page.id !== activeBoardId);
+      snapshots.current.delete(activeBoardId);
+      for (const item of [...objects, ...history.flat(), ...future.flat()]) {
+        const url = item.data.url;
+        if (typeof url === "string" && objectUrls.current.delete(url)) URL.revokeObjectURL(url);
+      }
+      setPages(remaining);
+      activatePage(remaining[Math.max(0, pageIndex - 1)].id, undefined, true);
     } catch {
-      setSaveStatus("error");
-      return false;
+      setUploadError("Could not delete the lesson page. Please try again.");
+      await saveNow();
+    } finally {
+      setSwitching(false);
+      setDeleting(false);
     }
   }
 
@@ -603,6 +691,10 @@ export function ClassroomEditor({
   }
 
   async function closeWhiteboard() {
+    if (sample) {
+      router.push("/");
+      return;
+    }
     if (isGuestMode) {
       router.push("/lessons");
       return;
@@ -693,7 +785,10 @@ export function ClassroomEditor({
   function getMaterialTargetAtPoint(point: { x: number; y: number }): MaterialTarget | null {
     const materialsAtPoint = materialObjects
       .filter((object) => object.data.displayState !== "minimized")
-      .filter((object) => point.x >= object.x && point.x <= object.x + object.width && point.y >= object.y && point.y <= object.y + object.height)
+      .filter(object => {
+        const b = getMaterialBounds(object);
+        return point.x >= b.x && point.x <= b.x + b.width && point.y >= b.y && point.y <= b.y + b.height;
+      })
       .sort((a, b) => b.z_index - a.z_index);
 
     const material = materialsAtPoint[0];
@@ -704,6 +799,16 @@ export function ClassroomEditor({
       pageNumber: material.type === "pdf" ? Number(material.data.page ?? 1) : null,
       bounds: getMaterialBounds(material)
     };
+  }
+
+  function updateMaterialSize(id: string, page: number | null, size: { width: number; height: number; pageCount?: number }) {
+    setObjects(current => current.map(item => {
+      if (item.id !== id || (page && Number(item.data.page ?? 1) !== page)) return item;
+      const dimensions = page
+        ? { pageWidth: size.width, pageHeight: size.height, pageCount: size.pageCount }
+        : { naturalWidth: size.width, naturalHeight: size.height };
+      return { ...item, data: { ...item.data, ...dimensions } };
+    }));
   }
 
   function patchMaterialData(id: string, dataPatch: Record<string, unknown>) {
@@ -751,10 +856,21 @@ export function ClassroomEditor({
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col overflow-hidden bg-slate-100">
+      {pendingFile && (
+        <UploadChoice file={pendingFile} cancel={() => setPendingFile(null)}
+          choose={newPage => void uploadMaterial(pendingFile, newPage)} />
+      )}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3 shadow-sm">
+        {sample ? (
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+            <strong className="text-leaf">LessonPip · Sofia’s sample lesson</strong>
+            <span className="text-sm text-slate-600">Demo edits disappear when you leave.</span>
+          </div>
+        ) : (
         <div className="flex min-w-0 items-center gap-3">
           <select
             className="field min-w-[180px] max-w-[min(260px,calc(100vw-6rem))] py-2 text-sm font-medium"
+            disabled={switching || isUploading}
             value={lesson.id}
             onChange={(event) => void openLesson(event.target.value)}
             aria-label="Open another lesson whiteboard"
@@ -766,8 +882,12 @@ export function ClassroomEditor({
             ))}
           </select>
         </div>
-        <div className="flex items-center gap-3">
-          <span className="text-sm text-slate-500">
+        )}
+        <div className="flex items-center gap-1 sm:gap-3">
+          <Feedback source={sample ? "demo" : isGuestMode ? "guest" : "workspace"} />
+          {sample ? (
+            <Link href="/signup" className="btn-primary">Sign up free</Link>
+          ) : <span className="text-sm text-slate-500">
             {saveStatus === "guest"
               ? "Not saved. Create an account to save your whiteboard."
               : saveStatus === "saving"
@@ -775,26 +895,75 @@ export function ClassroomEditor({
                 : saveStatus === "error"
                   ? "Save failed"
                   : "Saved"}
-          </span>
-          <button className="rounded-md p-2 text-slate-600 hover:bg-slate-100" onClick={() => void closeWhiteboard()} aria-label="Close whiteboard" title="Close">
+          </span>}
+          <button className="rounded-md p-2 text-slate-600 hover:bg-slate-100" disabled={switching || isUploading} onClick={() => void closeWhiteboard()} aria-label="Close whiteboard" title="Close">
             <X size={20} aria-hidden="true" />
           </button>
         </div>
         {uploadError ? <p className="basis-full text-sm text-coral">{uploadError}</p> : null}
       </div>
 
+      <nav aria-label="Lesson pages" className="flex shrink-0 items-center gap-3 border-b border-slate-200 bg-mist px-3">
+        <span className="hidden shrink-0 text-xs font-medium text-slate-600 sm:inline">Lesson pages</span>
+        <div className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
+          {pages.map((page, index) => {
+            const active = page.id === activeBoardId;
+            const whiteboard = page.name === "Board 1" || (sample && page.id === boards[0]?.id);
+            const label = whiteboard ? "Whiteboard" : page.name;
+            const Icon = whiteboard ? Presentation : FileText;
+            return (
+              <button key={page.id} ref={active ? activeTab : undefined}
+                title={label} aria-current={active ? "page" : undefined}
+                disabled={switching || isUploading}
+                onClick={() => void switchPage(page.id)}
+                className={`flex h-10 shrink-0 items-center gap-2 border-b-2 px-3 text-sm ${active
+                  ? "border-leaf bg-white font-medium text-leaf"
+                  : "border-transparent text-slate-600 hover:bg-white"}`}>
+                <Icon size={16} aria-hidden="true" />
+                <span>Page {index + 1}</span>
+                <span className="max-w-32 truncate text-xs sm:max-w-48">{label}</span>
+              </button>
+            );
+          })}
+        </div>
+        {pages.length > 1 && (
+          <button type="button" disabled={busy} onClick={() => void removePage()}
+            title={`Delete lesson page ${pageIndex + 1}`} aria-label="Delete lesson page"
+            className="flex shrink-0 items-center gap-1.5 rounded-md p-2 text-xs font-medium text-slate-600 hover:bg-red-50 hover:text-coral disabled:opacity-40">
+            <Trash2 size={16} aria-hidden="true" />
+            <span className="hidden sm:inline">Delete page</span>
+          </button>
+        )}
+      </nav>
+      {activePdf && (
+        <PdfControls key={activePdf.id} object={activePdf} pdfs={pdfs} disabled={busy}
+          selectPdf={setPdfId}
+          onPageChange={page => {
+            setSelectedId(null);
+            patchMaterialData(activePdf.id, { page });
+          }}
+        />
+      )}
       <div className="grid min-h-0 flex-1 grid-cols-1">
         <section className="relative min-h-0 bg-slate-100">
-          <div className="relative h-full min-w-0 overflow-hidden">
-            <div className="absolute left-4 top-1/2 z-30 -translate-y-1/2">
+          {busy && (
+            <div className="absolute inset-0 z-40 flex items-center justify-center gap-3 bg-white/80 text-sm" role="status">
+              {loadError ? <>Could not load this page.
+                <button className="btn-secondary" onClick={() => { setLoadError(false); setRetry(value => value + 1); }}>Retry</button>
+              </> : isUploading ? "Opening material..." : deleting ? "Deleting page..." : switching ? "Saving page..." : "Loading page..."}
+            </div>
+          )}
+          <div inert={busy} className="relative h-full min-w-0 overflow-hidden">
+            <div className="absolute left-3 top-1/2 z-30 max-h-[96%] -translate-y-1/2 overflow-y-auto">
               <Toolbar
                 tool={tool}
                 setTool={(nextTool) => {
-                  if (nextTool === "delete" && selectedId) {
+                  if (nextTool === "delete" && selectedId && !selectedMaterial) {
                     removeObject(selectedId);
                     setTool("select");
                     return;
                   }
+                  setSelectedId(null);
                   setTool(nextTool);
                 }}
                 undo={undo}
@@ -803,11 +972,11 @@ export function ClassroomEditor({
                 canUndo={history.length > 0}
                 canRedo={future.length > 0}
                 isUploading={isUploading}
-                uploadMaterial={uploadMaterial}
+                uploadMaterial={chooseFile}
                 exportBoardImage={exportBoardImage}
               />
             </div>
-            <div className="absolute left-20 top-4 z-20">
+            <div className="absolute left-20 right-2 top-4 z-20 w-fit max-w-[calc(100%-5.5rem)]">
               <ToolOptions
                 tool={tool}
                 selectedObject={objects.find((object) => object.id === selectedId)}
@@ -851,11 +1020,11 @@ export function ClassroomEditor({
             </div>
             <div
               ref={viewportRef}
-              className={`relative h-full min-h-[520px] w-full overflow-hidden bg-white ${
+              className={`relative h-full w-full overflow-hidden bg-white ${
                 tool === "hand" || spacePressed ? "cursor-grab active:cursor-grabbing" : ""
               }`}
             >
-              <div className="absolute bottom-4 right-4 z-20 flex items-center gap-1 rounded-md border border-slate-200 bg-white/95 p-1 shadow-sm">
+              <div className="absolute bottom-3 right-2 z-20 flex items-center gap-1 rounded-md border border-slate-200 bg-white/95 p-1 shadow-sm sm:right-4">
                 <button
                   className="rounded p-1.5 text-slate-600 hover:bg-slate-100"
                   onClick={() => zoomAt(viewportScale * 0.85)}
@@ -897,7 +1066,12 @@ export function ClassroomEditor({
                 onTouchStart={handleStageMouseDown}
                 onTouchMove={handleStageMouseMove}
                 onTouchEnd={handleStageMouseUp}
-                onDragEnd={(event) => setStagePosition({ x: event.target.x(), y: event.target.y() })}
+                onDragEnd={(event) => {
+                  // Transformer drags also bubble here, but only a stage drag pans the board.
+                  if (event.target !== event.currentTarget) return;
+                  setFitted(false);
+                  setStagePosition(event.target.position());
+                }}
                 onWheel={handleWheel}
               >
                 <Layer>
@@ -914,18 +1088,18 @@ export function ClassroomEditor({
                           onSelect={() => {
                             if (tool === "select") setSelectedId(object.id);
                           }}
-                          draggable={tool === "select"}
-                          listening
+                          draggable={tool === "select" && !spacePressed}
+                          listening={tool === "select" || tool === "delete"}
                           onChange={(patch) => patchObject(object.id, patch)}
                           onTextEdit={() => setEditingTextId(object.id)}
-                          onPdfPageChange={() => undefined}
                           onMaterialSize={() => undefined}
                         />
                       ];
                     }
 
                     const materialBounds = getMaterialBounds(object);
-                    const materialForRender = object;
+                    const localBounds = { ...materialBounds, x: 0, y: 0 };
+                    const movable = object.data.displayMode !== "document" && tool === "select" && !spacePressed;
                     const materialPage = object.type === "pdf" ? Number(object.data.page ?? 1) : null;
                     const annotations = object.data.displayState === "minimized"
                       ? []
@@ -933,91 +1107,80 @@ export function ClassroomEditor({
                           .filter((item) => item.parent_material_id === object.id)
                           .filter((item) => item.page_number === null || item.page_number === materialPage)
                           .filter((item) => item.id !== editingTextId)
-                          .map((item) => materialAnnotationToBoard(item, materialBounds))
+                          .map((item) => materialAnnotationToBoard(item, localBounds))
                           .sort((a, b) => (a.type === "text" ? 1 : 0) - (b.type === "text" ? 1 : 0));
 
                     return [
-                      <WhiteboardNode
+                      <Group
                         key={object.id}
-                        object={materialForRender}
-                        selected={false}
-                        onSelect={() => {
-                          if (tool !== "select") return;
-                          if (object.data.displayState === "minimized") {
-                            patchMaterialData(object.id, { displayState: "normal" });
-                            return;
-                          }
-                        }}
-                        draggable={false}
-                        listening={false}
-                        onHover={(hovered) => setMaterialHover(object.id, hovered)}
-                        onChange={(patch) => patchObject(object.id, patch)}
-                        onTextEdit={() => undefined}
-                        onPdfPageChange={(page, pageCount) => {
-                          patchObject(
-                            object.id,
-                            {
-                              data: {
-                                ...object.data,
-                                page,
-                                pageCount
-                              }
-                            },
-                            false
-                          );
-                        }}
-                        onMaterialSize={(size) => {
-                          const nextData =
-                            object.type === "pdf"
-                              ? { ...object.data, pageWidth: size.width, pageHeight: size.height }
-                              : { ...object.data, naturalWidth: size.width, naturalHeight: size.height };
-                          const sizePatch =
-                            object.data.displayMode === "fullBoard"
-                              ? fitMaterialToBoard({ ...object, data: nextData }, size)
-                              : { ...object, data: nextData };
-                          patchObject(object.id, {
-                            x: sizePatch.x,
-                            y: sizePatch.y,
-                            width: sizePatch.width,
-                            height: sizePatch.height,
-                            data: sizePatch.data
-                          }, false);
-                        }}
-                      />,
-                      <Rect
-                        key={`${object.id}-hit-surface`}
-                        name="material-hit-surface"
+                        id={object.id}
                         x={materialBounds.x}
                         y={materialBounds.y}
                         width={materialBounds.width}
                         height={materialBounds.height}
-                        fill="rgba(0,0,0,0)"
-                        listening
+                        draggable={movable}
                         onMouseEnter={() => setMaterialHover(object.id, true)}
                         onMouseLeave={() => setMaterialHover(object.id, false)}
-                      />,
-                      ...annotations.map((annotation) => (
+                        onDragEnd={event => {
+                          if (event.target !== event.currentTarget) return;
+                          patchObject(object.id, {
+                            x: object.x + event.target.x() - materialBounds.x,
+                            y: object.y + event.target.y() - materialBounds.y
+                          });
+                        }}
+                        onTransformEnd={event => {
+                          if (event.target !== event.currentTarget) return;
+                          const node = event.currentTarget;
+                          const scale = node.scaleX();
+                          node.scale({ x: 1, y: 1 });
+                          patchObject(object.id, {
+                            x: node.x() - (materialBounds.x - object.x) * scale,
+                            y: node.y() - (materialBounds.y - object.y) * scale,
+                            width: object.width * scale,
+                            height: object.height * scale
+                          });
+                        }}
+                      >
                         <WhiteboardNode
-                          key={annotation.id}
-                          object={annotation}
-                          selected={selectedId === annotation.id}
-                          onSelect={() => {
-                            if (tool === "select") setSelectedId(annotation.id);
-                          }}
-                          draggable={tool === "select"}
-                          listening
-                          onChange={(patch) => patchObject(annotation.id, boardPatchToMaterialPatch(patch, materialBounds))}
-                          onTextEdit={() => setEditingTextId(annotation.id)}
-                          onPdfPageChange={() => undefined}
-                          onMaterialSize={() => undefined}
+                          object={{ ...object, ...localBounds, id: `media-${object.id}` }}
+                          selected={false}
+                          onSelect={() => undefined}
+                          draggable={false}
+                          listening={false}
+                          onChange={() => undefined}
+                          onTextEdit={() => undefined}
+                          onMaterialSize={size => updateMaterialSize(object.id, materialPage, size)}
                         />
-                      ))
+                        <Rect
+                          name="material-hit-surface"
+                          width={materialBounds.width}
+                          height={materialBounds.height}
+                          fill="rgba(0,0,0,0)"
+                        />
+                        {annotations.map(annotation => (
+                          <WhiteboardNode
+                            key={annotation.id}
+                            object={annotation}
+                            selected={selectedId === annotation.id}
+                            onSelect={() => {
+                              if (tool === "select") setSelectedId(annotation.id);
+                            }}
+                            draggable={tool === "select" && !spacePressed}
+                            listening={tool === "select" || tool === "delete"}
+                            onChange={patch => patchObject(annotation.id, boardPatchToMaterialPatch(patch, localBounds))}
+                            onTextEdit={() => setEditingTextId(annotation.id)}
+                            onMaterialSize={() => undefined}
+                          />
+                        ))}
+                      </Group>
                     ];
                   })}
                   <Transformer
                     ref={transformerRef}
-                    rotateEnabled
-                    enabledAnchors={["top-left", "top-right", "bottom-left", "bottom-right", "middle-left", "middle-right"]}
+                    rotateEnabled={!selectedMaterial}
+                    flipEnabled={!selectedMaterial}
+                    keepRatio
+                    enabledAnchors={selectedMaterial ? ["top-left", "top-right", "bottom-left", "bottom-right"] : ["top-left", "top-right", "bottom-left", "bottom-right", "middle-left", "middle-right"]}
                     boundBoxFunc={(_oldBox, newBox) => {
                       if (newBox.width < 12 || newBox.height < 12) return _oldBox;
                       return newBox;
@@ -1028,7 +1191,7 @@ export function ClassroomEditor({
               {materialObjects.map((object) => (
                 <MaterialControls
                   key={object.id}
-                  object={objectToViewport(object)}
+                  object={objectToViewport({ ...object, ...getMaterialBounds(object) })}
                   visible={selectedId === object.id || hoveredMaterialId === object.id || controlsHoveredMaterialId === object.id}
                   onHover={(hovered) => setControlsHoveredMaterialId(hovered ? object.id : null)}
                   onMinimize={() => minimizeMaterial(object.id)}
@@ -1052,30 +1215,14 @@ export function ClassroomEditor({
                     }
 
                     patchObject(object.id, { data: { ...object.data, text } });
+                    if (text !== object.data.text) recordWhiteboardUse();
                     setEditingTextId(null);
                     setSelectedId(null);
                   }}
                 />
               ) : null}
-              {selectedId ? (
-                <PdfControls
-                  object={objects.find((object) => object.id === selectedId)}
-                  bounds={
-                    (() => {
-                      const object = objects.find((item) => item.id === selectedId);
-                      return object?.type === "pdf" ? viewportRectFromCanvas(getMaterialBounds(object)) : undefined;
-                    })()
-                  }
-                  onPageChange={(page) => {
-                    const object = objects.find((item) => item.id === selectedId);
-                    if (object?.type === "pdf") {
-                      patchObject(object.id, { data: { ...object.data, page } });
-                    }
-                  }}
-                />
-              ) : null}
               {minimizedMaterials.length ? (
-                <div className="absolute bottom-4 left-1/2 z-20 flex max-w-[min(720px,calc(100%-7rem))] -translate-x-1/2 gap-2 overflow-x-auto rounded-md border border-slate-200 bg-white/95 p-2 shadow-sm">
+                <div className="absolute bottom-16 left-1/2 z-20 flex max-w-[min(720px,calc(100%-7rem))] -translate-x-1/2 gap-2 overflow-x-auto rounded-md border border-slate-200 bg-white/95 p-2 shadow-sm">
                   {minimizedMaterials.map((object) => (
                     <button
                       key={object.id}
@@ -1094,6 +1241,33 @@ export function ClassroomEditor({
         </section>
       </div>
     </div>
+  );
+}
+
+function UploadChoice({ file, cancel, choose }: {
+  file: File;
+  cancel: () => void;
+  choose: (newPage: boolean) => void;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    ref.current?.showModal();
+  }, []);
+  return (
+    <dialog ref={ref} aria-labelledby="upload-title" onCancel={cancel}
+      className="m-auto w-[min(26rem,92vw)] rounded-lg bg-white p-5 text-ink shadow-xl backdrop:bg-black/30">
+      <div className="flex items-center justify-between gap-3">
+        <h2 id="upload-title" className="text-lg font-semibold">Add material</h2>
+        <button onClick={cancel} title="Cancel" aria-label="Cancel" className="rounded p-1 hover:bg-mist"><X size={18} /></button>
+      </div>
+      <p className="mb-5 mt-1 truncate text-sm text-slate-500" title={file.name}>{file.name}</p>
+      <button className="btn-secondary mb-2 w-full justify-start py-3 hover:border-leaf" onClick={() => choose(false)}>
+        <PanelsTopLeft size={18} className="text-leaf" /> Add to current whiteboard
+      </button>
+      <button className="btn-secondary w-full justify-start py-3 hover:border-leaf" onClick={() => choose(true)}>
+        <FilePlus2 size={18} className="text-leaf" /> Open as new lesson page
+      </button>
+    </dialog>
   );
 }
 
@@ -1117,7 +1291,7 @@ function Toolbar({
   canUndo: boolean;
   canRedo: boolean;
   isUploading: boolean;
-  uploadMaterial: (file: File) => Promise<void>;
+  uploadMaterial: (file: File) => void;
   exportBoardImage: () => void;
 }) {
   const tools = [
@@ -1399,7 +1573,6 @@ function WhiteboardNode({
   listening,
   onChange,
   onTextEdit,
-  onPdfPageChange,
   onMaterialSize,
   onHover
 }: {
@@ -1410,8 +1583,7 @@ function WhiteboardNode({
   listening: boolean;
   onChange: (patch: Partial<WhiteboardObject>) => void;
   onTextEdit: () => void;
-  onPdfPageChange: (page: number, pageCount?: number) => void;
-  onMaterialSize: (size: { width: number; height: number }) => void;
+  onMaterialSize: (size: { width: number; height: number; pageCount?: number }) => void;
   onHover?: (hovered: boolean) => void;
 }) {
   const common = {
@@ -1430,7 +1602,10 @@ function WhiteboardNode({
       onSelect();
     },
     onMouseDown: (event: Konva.KonvaEventObject<MouseEvent>) => {
-      event.cancelBubble = true;
+      if (draggable) event.cancelBubble = true;
+    },
+    onTouchStart: (event: Konva.KonvaEventObject<TouchEvent>) => {
+      if (draggable) event.cancelBubble = true;
     },
     onMouseEnter: () => onHover?.(true),
     onMouseLeave: () => onHover?.(false),
@@ -1484,12 +1659,12 @@ function WhiteboardNode({
 
     return (
       <PdfNode
+        key={String(object.data.url ?? "")}
         common={common}
         object={object}
         selected={selected}
         url={String(object.data.url ?? "")}
         page={Number(object.data.page ?? 1)}
-        onPageReady={onPdfPageChange}
         onPageSize={onMaterialSize}
       />
     );
@@ -1700,7 +1875,6 @@ function PdfNode({
   selected,
   url,
   page,
-  onPageReady,
   onPageSize
 }: {
   common: Record<string, unknown>;
@@ -1708,22 +1882,16 @@ function PdfNode({
   selected: boolean;
   url: string;
   page: number;
-  onPageReady: (page: number, pageCount?: number) => void;
-  onPageSize: (size: { width: number; height: number }) => void;
+  onPageSize: (size: { width: number; height: number; pageCount?: number }) => void;
 }) {
-  const { image, pageCount, pageSize } = usePdfPageImage(url, page);
+  const { image, pageCount, pageSize, failed } = usePdfPageImage(url, page);
 
   useEffect(() => {
-    if (pageCount && pageCount !== Number(object.data.pageCount ?? 0)) {
-      onPageReady(page, pageCount);
-    }
-  }, [object.data.pageCount, onPageReady, page, pageCount]);
-
-  useEffect(() => {
-    if (!pageSize) return;
-    if (Number(object.data.pageWidth) === pageSize.width && Number(object.data.pageHeight) === pageSize.height) return;
-    onPageSize(pageSize);
-  }, [object.data.pageHeight, object.data.pageWidth, onPageSize, pageSize]);
+    if (!pageSize || !pageCount) return;
+    if (Number(object.data.pageWidth) === pageSize.width && Number(object.data.pageHeight) === pageSize.height &&
+        Number(object.data.pageCount) === pageCount) return;
+    onPageSize({ ...pageSize, pageCount });
+  }, [object.data, onPageSize, pageCount, pageSize]);
 
   return (
     <>
@@ -1740,7 +1908,7 @@ function PdfNode({
           {...common}
           width={object.width}
           height={object.height}
-          text="Loading PDF..."
+          text={failed ? "Could not display this PDF page." : "Loading PDF..."}
           align="center"
           verticalAlign="middle"
           fill="#64748b"
@@ -1753,49 +1921,61 @@ function PdfNode({
   );
 }
 
-function PdfControls({
-  object,
-  bounds,
-  onPageChange
-}: {
-  object?: WhiteboardObject;
-  bounds?: { x: number; y: number; width: number; height: number };
+function PdfControls({ object, pdfs, disabled, selectPdf, onPageChange }: {
+  object: WhiteboardObject;
+  pdfs: WhiteboardObject[];
+  disabled: boolean;
+  selectPdf: (id: string) => void;
   onPageChange: (page: number) => void;
 }) {
-  if (object?.type !== "pdf") return null;
-
   const page = Number(object.data.page ?? 1);
-  const pageCount = Number(object.data.pageCount ?? 1);
-  const controlBounds = bounds ?? getMaterialBounds(object);
+  const count = Number(object.data.pageCount) || 0;
+  const filename = String(object.data.filename ?? "Document");
+  function jump(input: HTMLInputElement) {
+    const number = input.valueAsNumber;
+    if (Number.isInteger(number) && number >= 1 && number <= count && number !== page) {
+      onPageChange(number);
+    } else {
+      input.value = String(page);
+    }
+  }
 
   return (
-    <div
-      className="absolute flex items-center gap-2 rounded-md border border-slate-200 bg-white px-2 py-1 text-sm shadow-sm"
-      style={{
-        left: Math.max(8, controlBounds.x),
-        top: Math.max(8, controlBounds.y + 8)
-      }}
-    >
-      <button
-        className="rounded-md p-1 text-slate-600 hover:bg-slate-100 disabled:opacity-40"
-        disabled={page <= 1}
-        onClick={() => onPageChange(page - 1)}
-        aria-label="Previous PDF page"
-      >
-        <ChevronLeft size={16} aria-hidden="true" />
-      </button>
-      <span className="min-w-16 text-center text-slate-600">
-        {page} / {pageCount || "?"}
-      </span>
-      <button
-        className="rounded-md p-1 text-slate-600 hover:bg-slate-100 disabled:opacity-40"
-        disabled={pageCount > 0 && page >= pageCount}
-        onClick={() => onPageChange(page + 1)}
-        aria-label="Next PDF page"
-      >
-        <ChevronRight size={16} aria-hidden="true" />
-      </button>
-    </div>
+    <nav aria-label="PDF pages" className="flex h-11 shrink-0 items-center justify-center gap-2 border-b border-slate-200 bg-white px-2 text-sm sm:gap-4">
+      <div className="flex min-w-0 items-center gap-1.5 text-leaf">
+        <FileText size={16} className="shrink-0" aria-hidden="true" />
+        {pdfs.length > 1 ? (
+          <select aria-label="Choose PDF" disabled={disabled} value={object.id}
+            className="min-w-0 max-w-48 truncate rounded border border-slate-200 py-1 text-xs"
+            onChange={event => selectPdf(event.target.value)}>
+            {pdfs.map((pdf, i) => <option key={pdf.id} value={pdf.id}>{i + 1}. {String(pdf.data.filename ?? "PDF")}</option>)}
+          </select>
+        ) : <span className="max-w-56 truncate text-xs font-medium" title={filename}>{filename}</span>}
+      </div>
+      <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium text-slate-700">
+        <button className="rounded-md bg-mist p-2 text-leaf hover:bg-leaf/10 disabled:opacity-35"
+          disabled={disabled || page <= 1} onClick={() => onPageChange(page - 1)}
+          aria-label="Previous PDF page" title="Previous PDF page">
+          <ChevronLeft size={16} aria-hidden="true" />
+        </button>
+        <span>PDF page</span>
+        <input key={page} type="number" min={1} max={count} defaultValue={page}
+          aria-label="PDF page number" disabled={disabled || !count}
+          className="w-12 rounded border border-slate-300 py-1 text-center tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none"
+          onFocus={event => event.currentTarget.select()}
+          onBlur={event => jump(event.currentTarget)}
+          onKeyDown={event => {
+            if (event.key === "Escape") event.currentTarget.value = String(page);
+            if (event.key === "Enter" || event.key === "Escape") event.currentTarget.blur();
+          }} />
+        <span>of {count || "..."}</span>
+        <button className="rounded-md bg-mist p-2 text-leaf hover:bg-leaf/10 disabled:opacity-35"
+          disabled={disabled || page >= count} onClick={() => onPageChange(page + 1)}
+          aria-label="Next PDF page" title="Next PDF page">
+          <ChevronRight size={16} aria-hidden="true" />
+        </button>
+      </div>
+    </nav>
   );
 }
 
@@ -1818,57 +1998,87 @@ function useCanvasImage(url: string) {
   return image;
 }
 
+async function openPdf(url: string) {
+  const pdfjs = await import("pdfjs-dist");
+  pdfjs.GlobalWorkerOptions.workerSrc = new URL("pdfjs-dist/build/pdf.worker.min.mjs", import.meta.url).toString();
+  return pdfjs.getDocument({ url }).promise;
+}
+
+async function measureFile(url: string, isPdf: boolean) {
+  if (isPdf) {
+    const pdf = await openPdf(url);
+    try {
+      const page = await pdf.getPage(1);
+      const { width, height } = page.getViewport({ scale: 1.4 });
+      return { width, height, pageCount: pdf.numPages };
+    } finally {
+      await pdf.loadingTask.destroy();
+    }
+  }
+  const image = new window.Image();
+  image.src = url;
+  await image.decode();
+  return { width: image.naturalWidth, height: image.naturalHeight, pageCount: 1 };
+}
+
 function usePdfPageImage(url: string, page: number) {
-  const [image, setImage] = useState<HTMLImageElement | null>(null);
-  const [pageCount, setPageCount] = useState<number | null>(null);
-  const [pageSize, setPageSize] = useState<{ width: number; height: number } | null>(null);
+  type Pdf = Awaited<ReturnType<typeof openPdf>>;
+  const [pdf, setPdf] = useState<Pdf | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [rendered, setRendered] = useState<{
+    page: number;
+    image: HTMLCanvasElement;
+    size: { width: number; height: number };
+  } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-
-    async function renderPdfPage() {
-      if (!url) {
-        setImage(null);
-        setPageSize(null);
+    let loaded: Pdf | undefined;
+    void openPdf(url).then(document => {
+      if (cancelled) {
+        void document.loadingTask.destroy();
         return;
       }
-
-      const pdfjs = await import("pdfjs-dist");
-      pdfjs.GlobalWorkerOptions.workerSrc = `https://unpkg.com/pdfjs-dist@${pdfjs.version}/build/pdf.worker.min.mjs`;
-
-      const pdf = await pdfjs.getDocument({ url }).promise;
-      const safePage = Math.min(Math.max(page, 1), pdf.numPages);
-      const pdfPage = await pdf.getPage(safePage);
-      const viewport = pdfPage.getViewport({ scale: 1.4 });
-      const canvas = document.createElement("canvas");
-      const context = canvas.getContext("2d");
-      if (!context) return;
-
-      canvas.width = viewport.width;
-      canvas.height = viewport.height;
-      await pdfPage.render({ canvas, canvasContext: context, viewport }).promise;
-
-      if (cancelled) return;
-      setPageCount(pdf.numPages);
-      setPageSize({ width: viewport.width, height: viewport.height });
-
-      const nextImage = new window.Image();
-      nextImage.onload = () => {
-        if (!cancelled) setImage(nextImage);
-      };
-      nextImage.src = canvas.toDataURL("image/png");
-    }
-
-    void renderPdfPage().catch(() => {
-      if (!cancelled) setImage(null);
+      loaded = document;
+      setPdf(document);
+    }).catch(() => {
+      if (!cancelled) setFailed(true);
     });
-
     return () => {
       cancelled = true;
+      void loaded?.loadingTask.destroy();
     };
-  }, [page, url]);
+  }, [url]);
 
-  return { image, pageCount, pageSize };
+  useEffect(() => {
+    if (!pdf) return;
+    let cancelled = false;
+    let task: import("pdfjs-dist").RenderTask | undefined;
+    setFailed(false);
+    async function renderPage(documentPdf: Pdf) {
+      const pdfPage = await documentPdf.getPage(page);
+      if (cancelled) return;
+      const viewport = pdfPage.getViewport({ scale: 1.4 });
+      const canvas = document.createElement("canvas");
+      canvas.width = viewport.width;
+      canvas.height = viewport.height;
+      task = pdfPage.render({ canvas, viewport });
+      await task.promise;
+      if (!cancelled) {
+        setRendered({ page, image: canvas, size: { width: viewport.width, height: viewport.height } });
+      }
+    }
+    void renderPage(pdf).catch(() => {
+      if (!cancelled) setFailed(true);
+    });
+    return () => {
+      cancelled = true;
+      task?.cancel();
+    };
+  }, [page, pdf]);
+
+  const current = rendered?.page === page ? rendered : null;
+  return { image: current?.image, pageSize: current?.size, pageCount: pdf?.numPages, failed };
 }
 
 function InlineTextEditor({
@@ -1943,12 +2153,15 @@ function formatLessonDropdownDate(value: string) {
 }
 
 function getMaterialBounds(material: WhiteboardObject) {
-  return {
-    x: material.x,
-    y: material.y,
-    width: material.width,
-    height: material.height
-  };
+  const sourceWidth = Number(material.data.pageWidth ?? material.data.naturalWidth);
+  const sourceHeight = Number(material.data.pageHeight ?? material.data.naturalHeight);
+  if (!sourceWidth || !sourceHeight) {
+    return { x: material.x, y: material.y, width: material.width, height: material.height };
+  }
+  const scale = Math.min(material.width / sourceWidth, material.height / sourceHeight);
+  const width = sourceWidth * scale;
+  const height = sourceHeight * scale;
+  return { x: material.x + (material.width - width) / 2, y: material.y + (material.height - height) / 2, width, height };
 }
 
 function toRelativePoint(x: number, y: number, bounds: { x: number; y: number; width: number; height: number }) {
@@ -1960,6 +2173,9 @@ function toRelativePoint(x: number, y: number, bounds: { x: number; y: number; w
 
 function materialAnnotationToBoard(object: WhiteboardObject, bounds: { x: number; y: number; width: number; height: number }): WhiteboardObject {
   const data = { ...object.data };
+  const zoom = bounds.width / Number(data.referenceWidth || bounds.width);
+  if (data.fontSize) data.fontSize = Number(data.fontSize) * zoom;
+  if (data.strokeWidth) data.strokeWidth = Number(data.strokeWidth) * zoom;
 
   if (object.type === "pencil_stroke" || object.type === "highlighter_stroke") {
     if (Array.isArray(data.points)) {
@@ -1968,8 +2184,8 @@ function materialAnnotationToBoard(object: WhiteboardObject, bounds: { x: number
 
     return {
       ...object,
-      x: 0,
-      y: 0,
+      x: object.x * bounds.width,
+      y: object.y * bounds.height,
       width: 0,
       height: 0,
       data

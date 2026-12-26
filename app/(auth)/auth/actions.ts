@@ -1,6 +1,7 @@
 "use server";
 
 import { redirect } from "next/navigation";
+import { cookies } from "next/headers";
 import { createClient } from "@/lib/supabase/server";
 
 export async function signUp(formData: FormData) {
@@ -11,7 +12,7 @@ export async function signUp(formData: FormData) {
   const password = String(formData.get("password") ?? "");
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
-  const { error } = await supabase.auth.signUp({
+  const { data, error } = await supabase.auth.signUp({
     email,
     password,
     options: {
@@ -24,6 +25,10 @@ export async function signUp(formData: FormData) {
   });
 
   if (error) redirect(`/signup?error=${encodeURIComponent(error.message)}`);
+  // Only signal a new session, never a pending or obfuscated signup response.
+  if (data.session) {
+    (await cookies()).set("tutor_signup", "1", { path: "/", maxAge: 60, sameSite: "lax" });
+  }
   redirect("/dashboard");
 }
 

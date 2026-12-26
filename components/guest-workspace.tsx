@@ -102,6 +102,7 @@ export function GuestDashboard() {
         description="Try the tutor workspace before creating an account."
         action={
           <>
+            <Link className="btn-secondary" href="/demo">Try a lesson</Link>
             <Link className="btn-secondary" href="/students/new">
               <Plus size={16} aria-hidden="true" />
               Student

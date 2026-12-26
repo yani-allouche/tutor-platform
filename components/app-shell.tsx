@@ -1,5 +1,7 @@
+import { BrandMark } from "@/components/brand-mark";
+import { Feedback } from "@/components/feedback";
 import Link from "next/link";
-import { BookOpen, LayoutDashboard, LogIn, LogOut, Users, NotebookTabs, UserPlus } from "lucide-react";
+import { LayoutDashboard, LogIn, LogOut, Users, NotebookTabs, UserPlus } from "lucide-react";
 import { logOut } from "@/app/(auth)/auth/actions";
 
 const navItems = [
@@ -21,12 +23,10 @@ export function AppShell({
     <div className="min-h-screen bg-mist">
       <aside className="fixed inset-y-0 left-0 hidden w-64 border-r border-slate-200 bg-white px-4 py-5 lg:block">
         <Link href="/dashboard" className="mb-8 flex items-center gap-3">
-          <span className="flex size-10 items-center justify-center rounded-md bg-leaf text-white">
-            <BookOpen size={20} aria-hidden="true" />
-          </span>
+          <BrandMark size={40} />
           <span>
-            <span className="block text-sm font-semibold text-ink">Tutor Platform</span>
-            <span className="block text-xs text-slate-500">V1 workspace</span>
+            <span className="block text-sm font-semibold text-ink">LessonPip</span>
+            <span className="block text-xs text-slate-500">Tutor workspace</span>
           </span>
         </Link>
 
@@ -44,6 +44,7 @@ export function AppShell({
               </Link>
             );
           })}
+          <Feedback source={isGuest ? "guest" : "workspace"} />
         </nav>
 
         <div className="absolute inset-x-4 bottom-5 border-t border-slate-200 pt-4">
@@ -73,8 +74,8 @@ export function AppShell({
       <header className="border-b border-slate-200 bg-white px-4 py-3 lg:hidden">
         <div className="flex items-center justify-between gap-3">
           <Link href="/dashboard" className="flex items-center gap-2 font-semibold text-ink">
-            <BookOpen size={20} aria-hidden="true" />
-            Tutor Platform
+            <BrandMark size={26} />
+            LessonPip
           </Link>
           {isGuest ? (
             <div className="flex items-center gap-2">
@@ -94,6 +95,7 @@ export function AppShell({
           )}
         </div>
         <nav className="mt-3 flex gap-2 overflow-x-auto">
+          <Feedback source={isGuest ? "guest" : "workspace"} />
           {navItems.map((item) => (
             <Link
               key={item.href}
