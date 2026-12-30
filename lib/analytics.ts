@@ -5,6 +5,7 @@ const lastUseKey = "tutor-platform:whiteboard-use-day";
 export function sanitizeAnalyticsEvent(event: BeforeSendEvent) {
   try {
     const url = new URL(event.url);
+    if (url.pathname.startsWith("/shared")) return null;
     const path = url.pathname.replace(/^\/(lessons|students)\/(?!new(?:\/|$))[^/]+/, "/$1/[id]");
     return { ...event, url: url.origin + path };
   } catch {

@@ -16,8 +16,9 @@ export function Feedback({ source }: { source: "demo" | "guest" | "workspace" })
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ source, choice }), signal: AbortSignal.timeout(10000)
       });
-      setStatus(result.ok ? "done" : "error");
-      if (result.ok) {
+      const saved = result.status === 204;
+      setStatus(saved ? "done" : "error");
+      if (saved) {
         try { track("lesson_feedback", { source, choice }); } catch { /* Already recorded by the server. */ }
       }
     } catch {

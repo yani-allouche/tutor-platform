@@ -20,5 +20,5 @@ export function ProductAnalytics() {
     }
   }, [pathname]);
 
-  return <Analytics beforeSend={sanitizeAnalyticsEvent} />;
+  return pathname.startsWith("/shared") ? null : <Analytics beforeSend={sanitizeAnalyticsEvent} />;
 }

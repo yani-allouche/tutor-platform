@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { ShareLesson } from "@/components/share-lesson";
 import { Feedback } from "@/components/feedback";
 import { useRouter } from "next/navigation";
 import { Stage, Layer, Group, Rect, Ellipse, Text, Line, Arrow, Transformer, RegularPolygon, Image as KonvaImage } from "react-konva";
@@ -26,7 +27,7 @@ import {
   Redo2,
   RotateCcw,
   Shapes,
-  Trash2,
+  Share2,
   Type,
   Undo2,
   X,
@@ -86,30 +87,34 @@ function LessonWorkspace({
   boards,
   lessonOptions,
   sample,
+  sharedObjects,
   isGuestMode = false
 }: {
   lesson: LessonEditorData;
   boards: Board[];
   lessonOptions: LessonSummary[];
   sample?: WhiteboardObject[];
+  sharedObjects?: Record<string, WhiteboardObject[]>;
   isGuestMode?: boolean;
 }) {
   const router = useRouter();
+  const readOnly = Boolean(sharedObjects);
+  const localOnly = readOnly || isGuestMode;
   const [pages, setPages] = useState(() => [...boards].sort((a, b) => a.order - b.order));
   const [activeBoardId, setActiveBoardId] = useState(pages[0]?.id ?? "");
   const snapshots = useRef(new Map<string, PageSnapshot>());
   const objectUrls = useRef(new Set<string>());
   const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [switching, setSwitching] = useState(false);
-  const [ready, setReady] = useState(isGuestMode);
+  const [ready, setReady] = useState(localOnly);
   const [loadError, setLoadError] = useState(false);
   const [retry, setRetry] = useState(0);
   const [deleting, setDeleting] = useState(false);
   const [pdfId, setPdfId] = useState<string | null>(null);
   const activeTab = useRef<HTMLButtonElement>(null);
   const [fitted, setFitted] = useState(true);
-  const [tool, setTool] = useState<Tool>("select");
-  const [objects, setObjects] = useState<WhiteboardObject[]>(sample ?? []);
+  const [tool, setTool] = useState<Tool>(readOnly ? "hand" : "select");
+  const [objects, setObjects] = useState<WhiteboardObject[]>(sharedObjects?.[activeBoardId] ?? sample ?? []);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
   const [textColor, setTextColor] = useState("#172026");
@@ -154,7 +159,7 @@ function LessonWorkspace({
   const selected = objects.find(item => item.id === selectedId);
   const selectedMaterial = Boolean(selected && isMaterialObject(selected));
   const samplePage = sample && boards[0]?.id === activeBoardId;
-  const pageIndex = pages.findIndex(page => page.id === activeBoardId);
+  const [tooltip, setTooltip] = useState<{ label: string; top: number } | null>(null);
   const pdfs = materialObjects.filter(item => item.type === "pdf" && item.data.displayState !== "minimized");
   const activePdf = pdfs.find(item => item.id === pdfId) ?? pdfs[0];
   const [measured, setMeasured] = useState(false);
@@ -223,7 +228,7 @@ function LessonWorkspace({
   }, [selectedId, objects, tool, documentObject]);
 
   const saveNow = useCallback(async () => {
-    if (isGuestMode || !ready || (!saving.current && savedObjects.current === objects)) return true;
+    if (localOnly || !ready || (!saving.current && savedObjects.current === objects)) return true;
     saving.current = true;
     if (saveTimer.current) clearTimeout(saveTimer.current);
     setSaveStatus("saving");
@@ -245,10 +250,10 @@ function LessonWorkspace({
       setSaveStatus(ok ? "saved" : "error");
     }
     return ok;
-  }, [activeBoardId, objects, isGuestMode, ready]);
+  }, [activeBoardId, objects, localOnly, ready]);
 
   useEffect(() => {
-    if (isGuestMode || !ready) return;
+    if (localOnly || !ready) return;
     if (!saving.current && savedObjects.current === objects) {
       setSaveStatus("saved");
       return;
@@ -257,7 +262,7 @@ function LessonWorkspace({
     const timer = setTimeout(() => void saveNow(), 650);
     saveTimer.current = timer;
     return () => clearTimeout(timer);
-  }, [isGuestMode, objects, ready, saveNow]);
+  }, [localOnly, objects, ready, saveNow]);
 
   const updateObjects = useCallback((next: WhiteboardObject[], remember = true) => {
     if (remember) {
@@ -269,7 +274,7 @@ function LessonWorkspace({
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {
-      if (busy) return;
+      if (busy || readOnly) return;
       if (event.target instanceof Element && event.target.closest("dialog, input, textarea, select")) return;
       if (event.code === "Space" && !editingTextId) {
         event.preventDefault();
@@ -302,7 +307,7 @@ function LessonWorkspace({
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("keyup", handleKeyUp);
     };
-  }, [busy, editingTextId, selectedId, objects, updateObjects]);
+  }, [busy, readOnly, editingTextId, selectedId, objects, updateObjects]);
 
   function chooseFile(file: File) {
     if (!["application/pdf", "image/png", "image/jpeg"].includes(file.type)) {
@@ -623,7 +628,7 @@ function LessonWorkspace({
   function activatePage(id: string, initial?: WhiteboardObject[], discard = false) {
     if (ready && !discard) snapshots.current.set(activeBoardId, { objects, history, future, position: stagePosition, scale: viewportScale, fitted, pdfId });
     const cached = snapshots.current.get(id);
-    const next = cached?.objects ?? initial;
+    const next = cached?.objects ?? initial ?? sharedObjects?.[id];
     setFitted(cached?.fitted ?? true);
     setPdfId(cached?.pdfId ?? null);
     savedObjects.current = next ?? [];
@@ -635,7 +640,7 @@ function LessonWorkspace({
     setReady(Boolean(next));
     setLoadError(false);
     setActiveBoardId(id);
-    setTool("select");
+    setTool(readOnly ? "hand" : "select");
     setSelectedId(null);
     setEditingTextId(null);
     setHoveredMaterialId(null);
@@ -652,23 +657,32 @@ function LessonWorkspace({
     setSwitching(false);
   }
 
-  async function removePage() {
-    if (busy || pages.length <= 1 || pageIndex < 0) return;
+  async function removePage(pageIndex: number) {
+    const page = pages[pageIndex];
+    if (readOnly || busy || pages.length <= 1 || !page) return;
     if (!window.confirm(`Delete lesson page ${pageIndex + 1} and all its annotations? This cannot be undone.`)) return;
     setDeleting(true);
     setSwitching(true);
     try {
-      if (saveTimer.current) clearTimeout(saveTimer.current);
-      await saveQueue.current;
-      if (!isGuestMode) await deleteBoard(lesson.id, activeBoardId);
-      const remaining = pages.filter(page => page.id !== activeBoardId);
-      snapshots.current.delete(activeBoardId);
-      for (const item of [...objects, ...history.flat(), ...future.flat()]) {
-        const url = item.data.url;
-        if (typeof url === "string" && objectUrls.current.delete(url)) URL.revokeObjectURL(url);
+      const current = page.id === activeBoardId;
+      if (current) {
+        if (saveTimer.current) clearTimeout(saveTimer.current);
+        await saveQueue.current;
+      } else if (!await saveNow()) {
+        return;
+      }
+      if (!isGuestMode) await deleteBoard(lesson.id, page.id);
+      const remaining = pages.filter(item => item.id !== page.id);
+      const removed = current ? { objects, history, future } : snapshots.current.get(page.id);
+      snapshots.current.delete(page.id);
+      if (removed) {
+        for (const item of [...removed.objects, ...removed.history.flat(), ...removed.future.flat()]) {
+          const url = item.data.url;
+          if (typeof url === "string" && objectUrls.current.delete(url)) URL.revokeObjectURL(url);
+        }
       }
       setPages(remaining);
-      activatePage(remaining[Math.max(0, pageIndex - 1)].id, undefined, true);
+      if (current) activatePage(remaining[Math.max(0, pageIndex - 1)].id, undefined, true);
     } catch {
       setUploadError("Could not delete the lesson page. Please try again.");
       await saveNow();
@@ -861,7 +875,9 @@ function LessonWorkspace({
           choose={newPage => void uploadMaterial(pendingFile, newPage)} />
       )}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-white px-4 py-3 shadow-sm">
-        {sample ? (
+        {readOnly ? (
+          <strong className="text-leaf">LessonPip · Shared lesson · Read only</strong>
+        ) : sample ? (
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
             <strong className="text-leaf">LessonPip · Sofia’s sample lesson</strong>
             <span className="text-sm text-slate-600">Demo edits disappear when you leave.</span>
@@ -884,10 +900,23 @@ function LessonWorkspace({
         </div>
         )}
         <div className="flex items-center gap-1 sm:gap-3">
+          {readOnly ? (
+            <>
+              <form action="/shared/exit" method="post" onSubmit={event => {
+                if (!window.confirm("Sign out of all shared lessons on this device? You will need a new invitation to return.")) event.preventDefault();
+              }}>
+                <button className="p-2 text-sm text-leaf hover:underline" title="Sign out of shared lessons on this device">Sign out</button>
+              </form>
+              <button onClick={() => location.replace("/")} className="btn-secondary">Close lesson</button>
+            </>
+          ) : <>
           <Feedback source={sample ? "demo" : isGuestMode ? "guest" : "workspace"} />
-          {sample ? (
-            <Link href="/signup" className="btn-primary">Sign up free</Link>
-          ) : <span className="text-sm text-slate-500">
+          {isGuestMode ? (
+            <Link href="/login" title="Sign in to share this lesson" className="btn-primary px-3 py-2">
+              <Share2 size={16} aria-hidden /> Sign in to share
+            </Link>
+          ) : <ShareLesson lessonId={lesson.id} disabled={busy} save={saveNow} />}
+          {!sample && <span className="text-sm text-slate-500">
             {saveStatus === "guest"
               ? "Not saved. Create an account to save your whiteboard."
               : saveStatus === "saving"
@@ -899,6 +928,7 @@ function LessonWorkspace({
           <button className="rounded-md p-2 text-slate-600 hover:bg-slate-100" disabled={switching || isUploading} onClick={() => void closeWhiteboard()} aria-label="Close whiteboard" title="Close">
             <X size={20} aria-hidden="true" />
           </button>
+          </>}
         </div>
         {uploadError ? <p className="basis-full text-sm text-coral">{uploadError}</p> : null}
       </div>
@@ -912,28 +942,27 @@ function LessonWorkspace({
             const label = whiteboard ? "Whiteboard" : page.name;
             const Icon = whiteboard ? Presentation : FileText;
             return (
-              <button key={page.id} ref={active ? activeTab : undefined}
-                title={label} aria-current={active ? "page" : undefined}
-                disabled={switching || isUploading}
-                onClick={() => void switchPage(page.id)}
-                className={`flex h-10 shrink-0 items-center gap-2 border-b-2 px-3 text-sm ${active
-                  ? "border-leaf bg-white font-medium text-leaf"
-                  : "border-transparent text-slate-600 hover:bg-white"}`}>
-                <Icon size={16} aria-hidden="true" />
-                <span>Page {index + 1}</span>
-                <span className="max-w-32 truncate text-xs sm:max-w-48">{label}</span>
-              </button>
+              <div key={page.id} className={`flex shrink-0 items-center gap-1 border-b-2 px-2 text-sm ${active
+                ? "border-leaf bg-white font-medium text-leaf"
+                : "border-transparent text-slate-600 hover:bg-white"}`}>
+                <button ref={active ? activeTab : undefined} title={label} aria-current={active ? "page" : undefined}
+                  disabled={switching || isUploading} onClick={() => void switchPage(page.id)}
+                  className="flex h-10 items-center gap-2 px-1">
+                  <Icon size={16} aria-hidden="true" />
+                  <span>Page {index + 1}</span>
+                  <span className="max-w-32 truncate text-xs sm:max-w-48">{label}</span>
+                </button>
+                {!readOnly && pages.length > 1 && (
+                  <button type="button" disabled={busy} onClick={() => void removePage(index)}
+                    title={`Delete page ${index + 1}`} aria-label={`Delete lesson page ${index + 1}`}
+                    className="rounded p-1.5 hover:bg-red-50 hover:text-coral disabled:opacity-40">
+                    <X size={15} aria-hidden />
+                  </button>
+                )}
+              </div>
             );
           })}
         </div>
-        {pages.length > 1 && (
-          <button type="button" disabled={busy} onClick={() => void removePage()}
-            title={`Delete lesson page ${pageIndex + 1}`} aria-label="Delete lesson page"
-            className="flex shrink-0 items-center gap-1.5 rounded-md p-2 text-xs font-medium text-slate-600 hover:bg-red-50 hover:text-coral disabled:opacity-40">
-            <Trash2 size={16} aria-hidden="true" />
-            <span className="hidden sm:inline">Delete page</span>
-          </button>
-        )}
       </nav>
       {activePdf && (
         <PdfControls key={activePdf.id} object={activePdf} pdfs={pdfs} disabled={busy}
@@ -954,7 +983,18 @@ function LessonWorkspace({
             </div>
           )}
           <div inert={busy} className="relative h-full min-w-0 overflow-hidden">
-            <div className="absolute left-3 top-1/2 z-30 max-h-[96%] -translate-y-1/2 overflow-y-auto">
+            {!readOnly && <>
+            {tooltip && <span role="tooltip" style={{ top: tooltip.top }}
+              className="pointer-events-none absolute left-[68px] z-40 -translate-y-1/2 rounded bg-ink px-2 py-1 text-xs text-white shadow">{tooltip.label}</span>}
+            <div className="absolute left-3 top-1/2 z-30 max-h-[96%] -translate-y-1/2 overflow-y-auto"
+              onMouseOver={event => {
+                const target = (event.target as Element).closest("[aria-label]");
+                const parent = event.currentTarget.parentElement;
+                if (!target || !parent) return setTooltip(null);
+                const rect = target.getBoundingClientRect();
+                setTooltip({ label: target.getAttribute("aria-label")!, top: rect.top + rect.height / 2 - parent.getBoundingClientRect().top });
+              }}
+              onScroll={() => setTooltip(null)} onMouseLeave={() => setTooltip(null)} onPointerDown={() => setTooltip(null)}>
               <Toolbar
                 tool={tool}
                 setTool={(nextTool) => {
@@ -1018,6 +1058,7 @@ function LessonWorkspace({
                 setArrowWidth={setArrowWidth}
               />
             </div>
+            </>}
             <div
               ref={viewportRef}
               className={`relative h-full w-full overflow-hidden bg-white ${
@@ -1188,7 +1229,7 @@ function LessonWorkspace({
                   />
                 </Layer>
               </Stage>
-              {materialObjects.map((object) => (
+              {!readOnly && materialObjects.map((object) => (
                 <MaterialControls
                   key={object.id}
                   object={objectToViewport({ ...object, ...getMaterialBounds(object) })}
@@ -1265,7 +1306,7 @@ function UploadChoice({ file, cancel, choose }: {
         <PanelsTopLeft size={18} className="text-leaf" /> Add to current whiteboard
       </button>
       <button className="btn-secondary w-full justify-start py-3 hover:border-leaf" onClick={() => choose(true)}>
-        <FilePlus2 size={18} className="text-leaf" /> Open as new lesson page
+        <FilePlus2 size={18} className="text-leaf" /> Add a page to this lesson
       </button>
     </dialog>
   );
@@ -1315,7 +1356,7 @@ function Toolbar({
             className={`rounded-md p-2 ${tool === item.id ? "bg-leaf text-white" : "text-slate-600 hover:bg-slate-100"}`}
             onClick={() => setTool(item.id)}
             aria-label={item.label}
-            title={item.label}
+            aria-pressed={tool === item.id}
           >
             <Icon size={19} aria-hidden="true" />
           </button>
@@ -1327,7 +1368,7 @@ function Toolbar({
           isUploading ? "cursor-not-allowed text-slate-300" : "cursor-pointer text-slate-600 hover:bg-slate-100"
         }`}
         aria-label="Upload material"
-        title={isUploading ? "Uploading" : "Upload"}
+        aria-busy={isUploading}
       >
         <input
           className="sr-only"
@@ -1342,17 +1383,17 @@ function Toolbar({
         />
         {isUploading ? <FileText size={19} aria-hidden="true" /> : <ImageIcon size={19} aria-hidden="true" />}
       </label>
-      <button className="rounded-md p-2 text-slate-600 hover:bg-slate-100" onClick={exportBoardImage} aria-label="Export board" title="Export">
+      <button className="rounded-md p-2 text-slate-600 hover:bg-slate-100" onClick={exportBoardImage} aria-label="Export board">
         <Download size={19} aria-hidden="true" />
       </button>
       <div className="my-1 h-px w-8 bg-slate-200" />
-      <button className="rounded-md p-2 text-slate-600 hover:bg-slate-100 disabled:opacity-40" onClick={undo} disabled={!canUndo} aria-label="Undo" title="Undo">
+      <button className="rounded-md p-2 text-slate-600 hover:bg-slate-100 disabled:opacity-40" onClick={undo} disabled={!canUndo} aria-label="Undo">
         <Undo2 size={19} aria-hidden="true" />
       </button>
-      <button className="rounded-md p-2 text-slate-600 hover:bg-slate-100 disabled:opacity-40" onClick={redo} disabled={!canRedo} aria-label="Redo" title="Redo">
+      <button className="rounded-md p-2 text-slate-600 hover:bg-slate-100 disabled:opacity-40" onClick={redo} disabled={!canRedo} aria-label="Redo">
         <Redo2 size={19} aria-hidden="true" />
       </button>
-      <button className="rounded-md p-2 text-coral hover:bg-red-50" onClick={clearBoard} aria-label="Clear board" title="Clear board">
+      <button className="rounded-md p-2 text-coral hover:bg-red-50" onClick={clearBoard} aria-label="Clear board">
         <RotateCcw size={19} aria-hidden="true" />
       </button>
     </div>
